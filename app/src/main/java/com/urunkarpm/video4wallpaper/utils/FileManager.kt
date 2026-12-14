@@ -6,6 +6,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import android.webkit.MimeTypeMap
 import com.urunkarpm.video4wallpaper.data.model.VideoItem
 import org.json.JSONObject
 import java.io.File
@@ -15,29 +16,44 @@ object FileManager {
     private const val TAG = "FileManager"
 
     fun copyUriToInternalStorage(context: Context, sourceUri: Uri): File? {
+        var outputFile: File? = null
         return try {
             val wallpaperDir = File(context.filesDir, "wallpapers").apply { mkdirs() }
             val timestamp = System.currentTimeMillis()
-            val outputFile = File(wallpaperDir, "wallpaper_$timestamp.mp4")
-            
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+            val originalName = getDisplayNameFromUri(context, sourceUri)
+            val ext = resolveVideoExtension(context, sourceUri, originalName)
+            outputFile = File(wallpaperDir, "wallpaper_$timestamp.$ext")
+
+            val inputStream = context.contentResolver.openInputStream(sourceUri)
+            if (inputStream == null) {
+                Log.e(TAG, "Unable to open input stream for URI: $sourceUri")
+                return null
+            }
+
+            inputStream.use { input ->
                 FileOutputStream(outputFile).use { output ->
-                    input.copyTo(output)
+                    input.copyTo(output, bufferSize = 64 * 1024)
                 }
             }
 
-            // Extract original display name
-            val originalName = getDisplayNameFromUri(context, sourceUri) ?: outputFile.name
-
             // Extract metadata & thumbnail
-            val metadata = extractMetadataAndThumbnail(context, outputFile, originalName)
+            val metadata = extractMetadataAndThumbnail(context, outputFile, originalName ?: outputFile.name)
             saveVideoMetadata(outputFile, metadata)
 
             outputFile
         } catch (e: Exception) {
             Log.e(TAG, "Error copying URI to internal storage", e)
+            outputFile?.let { if (it.exists()) it.delete() }
             null
         }
+    }
+
+    private fun resolveVideoExtension(context: Context, uri: Uri, displayName: String?): String {
+        val fromName = displayName?.substringAfterLast('.', "")?.lowercase()?.takeIf { it in listOf("mp4", "webm", "mkv", "3gp") }
+        if (fromName != null) return fromName
+        val mimeType = context.contentResolver.getType(uri)
+        val fromMime = mimeType?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }?.lowercase()
+        return fromMime?.takeIf { it in listOf("mp4", "webm", "mkv", "3gp") } ?: "mp4"
     }
 
     fun getDisplayNameFromUri(context: Context, uri: Uri): String? {
@@ -177,11 +193,16 @@ object FileManager {
                 ?: retriever.frameAtTime
 
             if (bitmap != null) {
+                val scaled = scaleBitmapIfNeeded(bitmap, maxDimension = 512)
                 val thumbDir = File(context.filesDir, "thumbnails").apply { mkdirs() }
                 val thumbFile = File(thumbDir, "${videoFile.nameWithoutExtension}_thumb.jpg")
                 FileOutputStream(thumbFile).use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
                 }
+                if (scaled !== bitmap) {
+                    scaled.recycle()
+                }
+                bitmap.recycle()
                 thumbnailPath = thumbFile.absolutePath
             }
         } catch (e: Exception) {
@@ -200,5 +221,14 @@ object FileManager {
             height = height,
             thumbnailPath = thumbnailPath
         )
+    }
+
+    private fun scaleBitmapIfNeeded(source: Bitmap, maxDimension: Int): Bitmap {
+        val maxSide = maxOf(source.width, source.height)
+        if (maxSide <= maxDimension || maxSide <= 0) return source
+        val scale = maxDimension.toFloat() / maxSide
+        val targetW = (source.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (source.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, targetW, targetH, true)
     }
 }

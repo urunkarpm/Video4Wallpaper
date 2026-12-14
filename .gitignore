@@ -17,3 +17,7 @@ key.properties
 .agentsroom/handoff-summary-*.md
 .agentsroom/fork-context-*.txt
 .agents/mcp_config.json
+.agentsroom/transfer-context-*.txt
+.agentsroom/handoff-context-*.txt
+.agents/hooks.json
+.agents/agentsroom-hook.cmd

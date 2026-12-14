@@ -14,8 +14,8 @@ android {
         applicationId = "com.urunkarpm.video4wallpaper"
         minSdk = 28
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 6
+        versionName = "1.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -82,4 +82,7 @@ dependencies {
 
     // DataStore Preferences
     implementation("androidx.datastore:datastore-preferences:1.0.0")
+
+    // Unit Testing
+    testImplementation("junit:junit:4.13.2")
 }

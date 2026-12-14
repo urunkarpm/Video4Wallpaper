@@ -20,6 +20,7 @@ class PlaybackManager(private val context: Context) {
     }
 
     private var player: ExoPlayer? = null
+    private var consecutiveErrors = 0
 
     fun hasPlayer(): Boolean = player != null
 
@@ -67,13 +68,23 @@ class PlaybackManager(private val context: Context) {
                 addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
                         Log.e(TAG, "ExoPlayer error: ${error.message}", error)
-                        prepare()
+                        if (consecutiveErrors < 2) {
+                            consecutiveErrors++
+                            prepare()
+                        } else {
+                            Log.e(TAG, "Max consecutive playback errors reached; stopping retries.")
+                            stop()
+                        }
                     }
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         Log.d(TAG, "Playback state changed: $playbackState (READY=${Player.STATE_READY})")
+                        if (playbackState == Player.STATE_READY) {
+                            consecutiveErrors = 0
+                        }
                     }
                     override fun onRenderedFirstFrame() {
                         Log.d(TAG, "=== RENDERED FIRST FRAME ON SURFACE! ===")
+                        consecutiveErrors = 0
                     }
                 })
                 setMediaItem(MediaItem.fromUri(normalizedUri))
@@ -97,19 +108,35 @@ class PlaybackManager(private val context: Context) {
     }
 
     fun setScalingMode(mode: ScalingMode) {
-        player?.videoScalingMode = mode.exoScalingMode
+        val p = player ?: return
+        if (p.videoScalingMode != mode.exoScalingMode) {
+            p.videoScalingMode = mode.exoScalingMode
+        }
+    }
+
+    fun setLoopEnabled(enabled: Boolean) {
+        val p = player ?: return
+        val targetMode = if (enabled) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+        if (p.repeatMode != targetMode) {
+            p.repeatMode = targetMode
+        }
     }
 
     fun setSoundEnabled(enabled: Boolean) {
-        player?.let { p ->
+        val p = player ?: return
+        val disabled = !enabled
+        if (p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO) != disabled) {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, !enabled)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, disabled)
                 .build()
         }
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        player?.playbackParameters = PlaybackParameters(speed)
+        val p = player ?: return
+        if (p.playbackParameters.speed != speed) {
+            p.playbackParameters = PlaybackParameters(speed)
+        }
     }
 
     fun play() {
@@ -134,7 +161,6 @@ class PlaybackManager(private val context: Context) {
             it.release()
         }
         player = null
+        consecutiveErrors = 0
     }
-
-    fun isPlaying(): Boolean = player?.isPlaying == true
 }

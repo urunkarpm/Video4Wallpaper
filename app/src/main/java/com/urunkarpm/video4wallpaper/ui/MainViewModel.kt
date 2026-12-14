@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -25,7 +26,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val currentVersion: String = runCatching {
         application.packageManager.getPackageInfo(application.packageName, 0).versionName
-    }.getOrNull() ?: "1.2.0"
+    }.getOrNull() ?: "1.5.0"
 
     private val _videos = MutableStateFlow<List<VideoItem>>(emptyList())
     val videos: StateFlow<List<VideoItem>> = _videos.asStateFlow()
@@ -53,22 +54,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadVideos() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val files = wallpaperDir.listFiles()
-                ?.filter { it.isFile && it.extension.lowercase() in listOf("mp4", "webm", "gif", "mkv", "3gp") }
-                ?.sortedByDescending { it.lastModified() }
-                ?.map { file ->
-                    FileManager.loadVideoItem(getApplication(), file)
-                } ?: emptyList()
-            _videos.value = files
+        viewModelScope.launch {
+            reloadVideos()
         }
+    }
+
+    private suspend fun reloadVideos(): List<VideoItem> = withContext(Dispatchers.IO) {
+        val files = wallpaperDir.listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in listOf("mp4", "webm", "mkv", "3gp") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map { file ->
+                FileManager.loadVideoItem(getApplication(), file)
+            } ?: emptyList()
+        _videos.value = files
+        files
     }
 
     fun importVideo(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val file = FileManager.copyUriToInternalStorage(getApplication(), uri)
             if (file != null) {
-                loadVideos()
+                reloadVideos()
                 settingsRepository.setSelectedVideoUri(file.absolutePath)
             }
         }
@@ -85,7 +91,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val file = File(video.uri)
             if (file.exists()) {
                 FileManager.updateVideoDisplayName(file, newDisplayName)
-                loadVideos()
+                reloadVideos()
             }
         }
     }
@@ -94,9 +100,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val file = File(video.uri)
             FileManager.deleteVideoAndMetadata(file)
-            loadVideos()
+            val remaining = reloadVideos()
             if (selectedUri.value == video.uri) {
-                val remaining = _videos.value
                 settingsRepository.setSelectedVideoUri(remaining.firstOrNull()?.uri ?: "")
             }
         }

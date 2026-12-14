@@ -1,18 +1,14 @@
 package com.urunkarpm.video4wallpaper.ui
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
+import android.util.LruCache
 import android.view.SurfaceView
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,8 +32,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -47,17 +47,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import com.urunkarpm.video4wallpaper.data.model.ScalingMode
 import com.urunkarpm.video4wallpaper.data.model.VideoItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -80,9 +84,9 @@ fun VideoPickerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var isPlaying by remember { mutableStateOf(true) }
-    var currentPositionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var isMuted by remember { mutableStateOf(!soundEnabled) }
+    var isMuted by remember(soundEnabled) { mutableStateOf(!soundEnabled) }
+    var previewError by remember(selectedUri) { mutableStateOf<String?>(null) }
+    var videoAspectRatio by remember(selectedUri) { mutableStateOf<Float?>(null) }
 
     var videoToRename by remember { mutableStateOf<VideoItem?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -93,17 +97,23 @@ fun VideoPickerScreen(
             null
         } else {
             val uri = if (selectedUri.contains("://")) Uri.parse(selectedUri) else Uri.fromFile(File(selectedUri))
-            ExoPlayer.Builder(context).build().apply {
-                repeatMode = Player.REPEAT_MODE_ALL
-                videoScalingMode = scalingMode.exoScalingMode
-                playbackParameters = PlaybackParameters(playbackSpeed)
-                trackSelectionParameters = trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, isMuted)
-                    .build()
-                setMediaItem(MediaItem.fromUri(uri))
-                playWhenReady = true
-                prepare()
-            }
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(1000, 5000, 500, 1000)
+                .build()
+            ExoPlayer.Builder(context)
+                .setLoadControl(loadControl)
+                .build()
+                .apply {
+                    repeatMode = Player.REPEAT_MODE_ALL
+                    videoScalingMode = scalingMode.exoScalingMode
+                    playbackParameters = PlaybackParameters(playbackSpeed)
+                    trackSelectionParameters = trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, isMuted)
+                        .build()
+                    setMediaItem(MediaItem.fromUri(uri))
+                    playWhenReady = true
+                    prepare()
+                }
         }
     }
 
@@ -123,13 +133,26 @@ fun VideoPickerScreen(
         }
     }
 
-    LaunchedEffect(exoPlayer) {
-        val player = exoPlayer ?: return@LaunchedEffect
-        while (true) {
-            currentPositionMs = player.currentPosition.coerceAtLeast(0L)
-            durationMs = player.duration.coerceAtLeast(0L)
-            isPlaying = player.isPlaying
-            delay(250)
+    DisposableEffect(exoPlayer) {
+        val player = exoPlayer ?: return@DisposableEffect onDispose {}
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                previewError = error.localizedMessage ?: "Unable to play this video"
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoAspectRatio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
         }
     }
 
@@ -148,39 +171,14 @@ fun VideoPickerScreen(
         }
     }
 
-    val permissionToRequest = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_VIDEO
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    }
-
     val pickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let { onImportVideo(it) }
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (isGranted) {
-            pickerLauncher.launch("video/*")
-        } else {
-            Toast.makeText(context, "Permission required to access videos", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     val launchVideoPicker = {
-        val hasPermission = ContextCompat.checkSelfPermission(
-            context,
-            permissionToRequest
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (hasPermission) {
-            pickerLauncher.launch("video/*")
-        } else {
-            permissionLauncher.launch(permissionToRequest)
-        }
+        pickerLauncher.launch("video/*")
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -205,20 +203,51 @@ fun VideoPickerScreen(
                         elevation = CardDefaults.elevatedCardElevation(defaultElevation = 6.dp)
                     ) {
                         if (exoPlayer != null) {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                AndroidView(
-                                    factory = { ctx ->
-                                        SurfaceView(ctx).apply {
-                                            exoPlayer.setVideoSurfaceView(this)
-                                        }
-                                    },
-                                    update = { surfaceView ->
-                                        exoPlayer.setVideoSurfaceView(surfaceView)
-                                    },
-                                    modifier = Modifier
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val aspectRatio = videoAspectRatio
+                                val surfaceModifier = if (scalingMode == ScalingMode.FIT && aspectRatio != null && aspectRatio > 0f) {
+                                    Modifier
+                                        .fillMaxHeight()
+                                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = true)
+                                } else {
+                                    Modifier
                                         .fillMaxSize()
                                         .clip(RoundedCornerShape(24.dp))
-                                )
+                                }
+
+                                key(exoPlayer) {
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            SurfaceView(ctx).apply {
+                                                exoPlayer.setVideoSurfaceView(this)
+                                            }
+                                        },
+                                        modifier = surfaceModifier
+                                    )
+                                }
+
+                                val errorText = previewError
+                                if (errorText != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = 0.7f))
+                                            .padding(16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = errorText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.White,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
 
                                 // Glassmorphism Controls Overlay
                                 Column(
@@ -260,10 +289,51 @@ fun VideoPickerScreen(
                                                 .size(36.dp)
                                                 .background(Color.Black.copy(alpha = 0.55f), CircleShape)
                                         ) {
-                                            Text(
-                                                text = if (isMuted) "🔇" else "🔊",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
+                                            Canvas(modifier = Modifier.size(18.dp)) {
+                                                val w = size.width
+                                                val h = size.height
+                                                val speakerPath = Path().apply {
+                                                    moveTo(w * 0.12f, h * 0.36f)
+                                                    lineTo(w * 0.36f, h * 0.36f)
+                                                    lineTo(w * 0.62f, h * 0.16f)
+                                                    lineTo(w * 0.62f, h * 0.84f)
+                                                    lineTo(w * 0.36f, h * 0.64f)
+                                                    lineTo(w * 0.12f, h * 0.64f)
+                                                    close()
+                                                }
+                                                drawPath(speakerPath, color = Color.White)
+                                                if (isMuted) {
+                                                    drawLine(
+                                                        color = Color.White,
+                                                        start = Offset(w * 0.72f, h * 0.32f),
+                                                        end = Offset(w * 0.94f, h * 0.68f),
+                                                        strokeWidth = 2.dp.toPx(),
+                                                        cap = StrokeCap.Round
+                                                    )
+                                                    drawLine(
+                                                        color = Color.White,
+                                                        start = Offset(w * 0.94f, h * 0.32f),
+                                                        end = Offset(w * 0.72f, h * 0.68f),
+                                                        strokeWidth = 2.dp.toPx(),
+                                                        cap = StrokeCap.Round
+                                                    )
+                                                } else {
+                                                    drawLine(
+                                                        color = Color.White,
+                                                        start = Offset(w * 0.76f, h * 0.34f),
+                                                        end = Offset(w * 0.76f, h * 0.66f),
+                                                        strokeWidth = 2.dp.toPx(),
+                                                        cap = StrokeCap.Round
+                                                    )
+                                                    drawLine(
+                                                        color = Color.White,
+                                                        start = Offset(w * 0.90f, h * 0.22f),
+                                                        end = Offset(w * 0.90f, h * 0.78f),
+                                                        strokeWidth = 2.dp.toPx(),
+                                                        cap = StrokeCap.Round
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
@@ -285,56 +355,37 @@ fun VideoPickerScreen(
                                                 .size(52.dp)
                                                 .background(Color.Black.copy(alpha = 0.55f), CircleShape)
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Default.PlayArrow,
-                                                contentDescription = "Toggle Play",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(32.dp)
-                                            )
+                                            if (isPlaying) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(5.dp)
+                                                            .height(18.dp)
+                                                            .background(Color.White, RoundedCornerShape(2.dp))
+                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(5.dp)
+                                                            .height(18.dp)
+                                                            .background(Color.White, RoundedCornerShape(2.dp))
+                                                    )
+                                                }
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.PlayArrow,
+                                                    contentDescription = "Play",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(32.dp)
+                                                )
+                                            }
                                         }
                                     }
 
-                                    // Bottom seekbar & duration
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                                    ) {
-                                        Slider(
-                                            value = if (durationMs > 0) currentPositionMs.toFloat() else 0f,
-                                            onValueChange = { newPos ->
-                                                currentPositionMs = newPos.toLong()
-                                                exoPlayer.seekTo(newPos.toLong())
-                                            },
-                                            valueRange = 0f..(if (durationMs > 0) durationMs.toFloat() else 1f),
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = MaterialTheme.colorScheme.primary,
-                                                activeTrackColor = MaterialTheme.colorScheme.primary,
-                                                inactiveTrackColor = Color.White.copy(alpha = 0.4f)
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(22.dp)
-                                        )
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = formatDuration(currentPositionMs),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White
-                                            )
-                                            Text(
-                                                text = formatDuration(durationMs),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White
-                                            )
-                                        }
-                                    }
+                                    // Bottom seekbar & duration (scoped to isolate 250ms ticker recompositions)
+                                    PreviewSeekBar(exoPlayer = exoPlayer, isPlaying = isPlaying)
                                 }
                             }
                         } else {
@@ -362,48 +413,48 @@ fun VideoPickerScreen(
                                 }
                             }
                         }
+                    }
 
-                        // Apply as Live Wallpaper Button
-                        Button(
-                            onClick = onApplyWallpaper,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            enabled = selectedUri != null || videos.isNotEmpty()
-                        ) {
-                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Apply as Live Wallpaper",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                            )
-                        }
+                    // Apply as Live Wallpaper Button
+                    Button(
+                        onClick = onApplyWallpaper,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        enabled = selectedUri != null || videos.isNotEmpty()
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Apply as Live Wallpaper",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
 
-                        // Section Title: Gallery Videos
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Wallpaper Collection",
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            if (videos.isNotEmpty()) {
-                                Badge(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                ) {
-                                    Text(
-                                        text = "${videos.size} videos",
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                }
+                    // Section Title: Gallery Videos
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Wallpaper Collection",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (videos.isNotEmpty()) {
+                            Badge(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ) {
+                                Text(
+                                    text = "${videos.size} videos",
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
                             }
                         }
                     }
@@ -437,7 +488,7 @@ fun VideoPickerScreen(
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
                             Text(
-                                text = "Import MP4, WebM, or GIF files to set smooth animated wallpapers on your home or lock screen.",
+                                text = "Import MP4, WebM, MKV, or 3GP files to set smooth animated wallpapers on your home or lock screen.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
@@ -483,19 +534,25 @@ fun VideoPickerScreen(
                                     .background(MaterialTheme.colorScheme.surfaceVariant),
                                 contentAlignment = Alignment.BottomEnd
                             ) {
-                                val thumbFile = video.thumbnailPath?.let { File(it) }
-                                if (thumbFile != null && thumbFile.exists()) {
-                                    val bitmap = remember(thumbFile.absolutePath) {
-                                        BitmapFactory.decodeFile(thumbFile.absolutePath)
+                                val thumbBitmap by produceState<ImageBitmap?>(
+                                    initialValue = video.thumbnailPath?.let { thumbnailCache.get(it) },
+                                    key1 = video.thumbnailPath
+                                ) {
+                                    val path = video.thumbnailPath ?: return@produceState
+                                    value = thumbnailCache.get(path) ?: withContext(Dispatchers.IO) {
+                                        decodeSampledBitmap(path, maxDimension = 512)?.asImageBitmap()?.also {
+                                            thumbnailCache.put(path, it)
+                                        }
                                     }
-                                    bitmap?.let { b ->
-                                        Image(
-                                            bitmap = b.asImageBitmap(),
-                                            contentDescription = "Thumbnail for ${video.displayName}",
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    }
+                                }
+                                val currentBitmap = thumbBitmap
+                                if (currentBitmap != null) {
+                                    Image(
+                                        bitmap = currentBitmap,
+                                        contentDescription = "Thumbnail for ${video.displayName}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
                                 } else {
                                     Icon(
                                         imageVector = Icons.Default.PlayArrow,
@@ -675,6 +732,78 @@ fun VideoPickerScreen(
             }
         )
     }
+}
+
+@Composable
+private fun PreviewSeekBar(exoPlayer: ExoPlayer, isPlaying: Boolean) {
+    var currentPositionMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(0L)) }
+    var durationMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.duration.coerceAtLeast(0L)) }
+
+    LaunchedEffect(exoPlayer, isPlaying) {
+        currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        durationMs = exoPlayer.duration.coerceAtLeast(0L)
+        while (isPlaying) {
+            delay(250)
+            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            durationMs = exoPlayer.duration.coerceAtLeast(0L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Slider(
+            value = if (durationMs > 0) currentPositionMs.toFloat() else 0f,
+            onValueChange = { newPos ->
+                currentPositionMs = newPos.toLong()
+                exoPlayer.seekTo(newPos.toLong())
+            },
+            valueRange = 0f..(if (durationMs > 0) durationMs.toFloat() else 1f),
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.primary,
+                activeTrackColor = MaterialTheme.colorScheme.primary,
+                inactiveTrackColor = Color.White.copy(alpha = 0.4f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = formatDuration(currentPositionMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White
+            )
+            Text(
+                text = formatDuration(durationMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White
+            )
+        }
+    }
+}
+
+private val thumbnailCache = LruCache<String, ImageBitmap>(24)
+
+private fun decodeSampledBitmap(path: String, maxDimension: Int): android.graphics.Bitmap? {
+    val file = File(path)
+    if (!file.exists()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    var sampleSize = 1
+    while (bounds.outWidth / sampleSize > maxDimension || bounds.outHeight / sampleSize > maxDimension) {
+        sampleSize *= 2
+    }
+    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return BitmapFactory.decodeFile(file.absolutePath, options)
 }
 
 private fun formatDuration(durationMs: Long): String {

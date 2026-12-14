@@ -33,6 +33,10 @@ class VideoWallpaperService : WallpaperService() {
         private lateinit var playbackManager: PlaybackManager
         private lateinit var settingsRepository: SettingsRepository
 
+        private var isWallpaperVisible: Boolean = false
+        private val powerManager: PowerManager? by lazy {
+            getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }
         private var currentVideoUri: Uri? = null
         private var isLoopEnabled: Boolean = true
         private var pauseOnBatterySaver: Boolean = true
@@ -60,7 +64,7 @@ class VideoWallpaperService : WallpaperService() {
                 this@VideoWallpaperService,
                 screenAndPowerReceiver,
                 filter,
-                ContextCompat.RECEIVER_EXPORTED
+                ContextCompat.RECEIVER_NOT_EXPORTED
             )
             observeSettings()
         }
@@ -73,26 +77,22 @@ class VideoWallpaperService : WallpaperService() {
 
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             super.onSurfaceChanged(holder, format, width, height)
-            playbackManager.setSurface(holder.surface)
             updatePlayer()
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
             Log.d(TAG, "onVisibilityChanged: visible=$visible, isPreview=$isPreview")
+            isWallpaperVisible = visible
+            updatePlaybackState()
         }
 
-        private fun isScreenOn(): Boolean {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            return pm?.isInteractive == true
-        }
+        private fun isScreenOn(): Boolean = powerManager?.isInteractive == true
 
-        private fun isPowerSaveMode(): Boolean {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            return pm?.isPowerSaveMode == true
-        }
+        private fun isPowerSaveMode(): Boolean = powerManager?.isPowerSaveMode == true
 
         private fun shouldPlay(): Boolean {
+            if (!isWallpaperVisible) return false
             if (!isScreenOn()) return false
             if (pauseOnBatterySaver && isPowerSaveMode()) return false
             return true
@@ -113,7 +113,12 @@ class VideoWallpaperService : WallpaperService() {
         private fun observeSettings() {
             serviceScope.launch {
                 settingsRepository.selectedVideoUri.collect { uriString ->
-                    if (!uriString.isNullOrEmpty()) {
+                    if (uriString.isNullOrEmpty()) {
+                        if (currentVideoUri != null) {
+                            currentVideoUri = null
+                            playbackManager.release()
+                        }
+                    } else {
                         val newUri = if (uriString.startsWith("/")) {
                             Uri.fromFile(File(uriString))
                         } else {
@@ -130,6 +135,7 @@ class VideoWallpaperService : WallpaperService() {
             serviceScope.launch {
                 settingsRepository.loopEnabled.collect { loop ->
                     isLoopEnabled = loop
+                    playbackManager.setLoopEnabled(loop)
                 }
             }
             serviceScope.launch {
